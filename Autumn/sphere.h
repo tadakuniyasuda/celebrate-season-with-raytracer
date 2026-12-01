@@ -5,14 +5,16 @@
 // ============================================================
 #pragma once
 #include <cmath>			// std::sqrt
+#include <memory> 
 #include "hittable.h"
 
 class sphere : public hittable {
 public:
-	// shine = 0.0fがデフォルト。0=ツヤなし
-	sphere(const vec3& center, float radius, const vec3& albedo, float shine = 0.0f)
-		: center(center), radius(radius), albedo(albedo), shine(shine) {
+	// コンストラクタ: albedo と shine の代わりに material
+	sphere(const vec3& center, float radius, std::shared_ptr<material> mat)
+		: center(center), radius(radius), mat(mat) {
 	}
+
 
 	// 
 	bool hit(const ray& r, float t_min, float t_max, hit_record& rec) const override
@@ -33,7 +35,7 @@ public:
 		float t = (-b - sqrtD) / (2.0f * a);
 
 		// 範囲外なら奥（大きいt）を試す
-		if(t <= t_min || t >= t_max)
+		if (t <= t_min || t >= t_max)
 		{
 			t = (-b + sqrtD) / (2.0f * a);
 			if (t <= t_min || t >= t_max)
@@ -47,14 +49,19 @@ public:
 		rec.p = r.at(t);
 		vec3 outward_normal = (rec.p - center) / radius;
 		rec.set_face_normal(r, outward_normal);
-		rec.albedo = albedo;
-		rec.shine = shine;
+		// hit() の最後: rec.albedo / rec.shine の2行をこの1行に
+		rec.mat = mat;
 		return true;
+	}
+
+	// ← BVH で追加: 球を包む箱 = 中心 ± 半径（立方体）
+	aabb bounding_box() const override {
+		vec3 rv(radius, radius, radius);
+		return aabb(center - rv, center + rv);
 	}
 
 private:
 	vec3 center;
 	float radius;
-	vec3 albedo;
-	float shine;
+	std::shared_ptr<material> mat;
 };

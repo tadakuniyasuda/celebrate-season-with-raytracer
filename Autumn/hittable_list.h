@@ -44,4 +44,12 @@ public:
 		return hit_anything;
 	}
 
+	// ← BVH で追加: リストの中身を全部包む箱
+	aabb bounding_box() const override {
+		aabb box = objects[0]->bounding_box();
+		for (size_t i = 1; i < objects.size(); i++)
+			box = aabb(box, objects[i]->bounding_box());
+		return box;
+	}
+
 };

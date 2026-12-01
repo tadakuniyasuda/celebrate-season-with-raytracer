@@ -1,89 +1,119 @@
-// camera.h
-//  world（物体のリスト）を受け取って、画像（色の配列）を返す
-//    main()       → 「何を置くか」だけ
-//    camera       → 「どう撮るか」
-//    display.h    → 「どう表示するか」
+// ============================================================
+//  camera.h
+
+//  Part 3+: 位置と向きを決められるカメラ + 被写界深度（ぼけ）
+// 
 // ============================================================
 #pragma once
-#include <algorithm>   // std::max
-#include <cmath>       // std::pow
-#include "vec3.h"
+#include <cmath>        // std::tan, std::sqrt
+#include <iostream>     // std::clog 
+#include <vector>       // std::vector 
 #include "hittable.h"
-#include <Vector>
-
+#include "material.h"
 
 class camera {
 public:
-    int width = 800;
-    int height = 450;
+    int width = 400 *2;                // 画像の横のピクセル数
+    int height = 225 * 2;               // 画像の縦のピクセル数 16:9
+    int samples_per_pixel = 100;    // 1ピクセルあたりのレイの数
+    int max_depth = 12;             // レイが跳ね返る回数の上限
+
+    vec3 look_from = vec3(0.0f, 0.0f, 0.0f);   // カメラの位置
+    vec3 look_at = vec3(0.0f, 0.0f, -1.0f);  // 見ている点
+    vec3 vup = vec3(0.0f, 1.0f, 0.0f);   // 上の方向
+
+    //  === レンズの設定 === 
+    float vfov = 90.0f;                        // 縦の画角（度）
+                                                // 大きい　広角 (たくさん映る)
+                                                // 小さい　望遠(ズーム/背景が近くに見える)
+    float aperture = 0.0f;                     // レンズの大きさ（0 = ぼけなし）
+    float focus_dist = 1.0f;                   // ピントが合う距離 (ピンとが合う距離)
+
+    // ---------------------------------------------------------------------------------------
+    // render : シーン全体を撮影して画像を返す
+    // const hittable& world = シーン　
+    // ---------------------------------------------------------------------------------------
 
     std::vector<vec3> render(const hittable& world) const
     {
-        // ratioから窓を計算
-        float viewport_height = 2.0f;
-        float viewport_width = viewport_height * float(width) / float(height);
+        // ---- 画角から窓の大きさを決める ----
+        // カメラの前、focus_dist の距離に窓があり、その窓を通してレイを飛ばす
 
-        vec3 origin(0.0f, 0.0f, 0.0f);                                  // 目の位置
-        vec3 horizontal(viewport_width, 0.0f, 0.0f);                    // 窓の幅
-        vec3 vertical(0.0f, viewport_height, 0.0f);                     // 窓の高さ
-        // 窓の左下の角: 中心から半分左・半分下、そして 1 前（ - z）
-        vec3 lower_left = origin - horizontal / 2.0f - vertical / 2.0f
-            - vec3(0.0f, 0.0f, 1.0f);
+        // 直角三角形(tan(Θ/2) = 窓の半分の高さ / 距離
+        float theta = vfov * 3.14159265f / 180.0f;  // 度 -> ラジアン
+        float h = std::tan(theta / 2.0f);           // 距離 1の時の窓の半分の高さ
+        float viewport_height = 2.0f * h * focus_dist;
+        float viewport_width = viewport_height * float(width) / float(height);  // 画像と同じ縦横比
 
-        // rayを全ピクセル飛ばす
+        // ---- カメラの向き（3本の軸）----
+        // 外積(cross(a,b) = aとbの両方に垂直な向き)
+        // 
+        vec3 w = unit_vector(look_from - look_at);   // 後ろ向き
+        vec3 u = unit_vector(cross(vup, w));         // 右
+        vec3 v = cross(w, u);                        // 上
+
+        // 窓の位置を空間の中に置く
+        vec3 horizontal = viewport_width * u;       // 窓の横幅(右向き)
+        vec3 vertical = viewport_height * v;        // 窓の高さ(上向き)
+        // 窓の左下の角 = カメラ位置　→ 前にfocus_dist進んで左/下に半分
+        vec3 lower_left = look_from - horizontal / 2.0f - vertical / 2.0f - focus_dist * w; 
+
+        // 全ピクセルにレイを飛ばす
+        // OpenMP: 行ごとに複数のCPUコアで同時に計算する
+        // schedule(dynamic)= 終わったコアから次の行をもらう（重い行と軽い行の差をならす）
         std::vector<vec3> image(width * height);
+#pragma omp parallel for schedule(dynamic)
         for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
-                // ピクセル位置を0から１(vは上下反転)
-                float u = float(x) / float(width - 1);
-                float v = float(height - 1 - y) / float(height - 1);
-                // 目から窓のこの位置を通るレイ
-                ray r(origin, lower_left + u * horizontal + v * vertical - origin);
-                // 2dのx,y →　1Dの番号 (y * 幅 +x)
-                image[y * width + x] = ray_color(r, world);
+                vec3 color; // このピクセルの色の合計（vec3()は0で初期化される）
+
+                // 1ピクセルの中で少しづつずらしたレイを何本も飛ばして平均する（アンチエイリアス）
+                for (int s = 0; s < samples_per_pixel; s++) {
+                    // まどの上のどこを通るか（0～1）random_float()でピクセル内をランダムに
+                    float sx = (float(x) + random_float()) / float(width - 1);
+                    // 画像は上から下、窓はしたから上なので、Ｙをひっくり返す
+                    float sy = (float(height - 1 - y) + random_float()) / float(height - 1);
+
+                    // ---- レンズのぼけ: レイの出発点をレンズの中で少しずらす ----
+                    vec3 rd = (aperture / 2.0f) * random_in_unit_disk();    // レンズの円の中のランダムな点
+                    vec3 offset = u * rd.x() + v * rd.y();                  // カメラの右・上の向きに
+                    vec3 origin = look_from + offset;
+
+                    // 出発点　→　窓の上の点へ向かうレイ
+                    ray r(origin, lower_left + sx * horizontal + sy * vertical - origin);
+                    color += ray_color(r, max_depth, world);
+                }
+                color = color / float(samples_per_pixel);
+                // ガンマ（sqrtで暗い部分を持ち上げる）
+                image[y * width + x] = vec3(std::sqrt(color.x()), std::sqrt(color.y()), std::sqrt(color.z()));
             }
         }
         return image;
     }
-private:
-    // レイが何色をみるのか
-    vec3 ray_color(const ray& r, const hittable& world) const
-    {
-        vec3 sunDir = unit_vector(vec3(-1.0f, 0.45f, 0.35f));  // 太陽の方向
-        vec3 sunColor(1.0f, 0.85f, 0.6f);                       // 夕日の色
-        vec3 ambient(0.22f, 0.20f, 0.30f);                      // 環境の光
 
+private:
+    vec3 ray_color(const ray& r, int depth, const hittable& world) const
+    {
+        if (depth <= 0) return vec3();
         hit_record rec;
         if (world.hit(r, 0.001f, 1e30f, rec)) {
-            // ---- 影レイ ----
-            // 当たった点から太陽に向けて、もう1本レイを飛ばす
-            // 途中で何かに当たる = 太陽が遮られている = 影の中
-            ray shadowRay(rec.p, sunDir);
-            hit_record blocker;
-            bool inShadow = world.hit(shadowRay, 0.001f, 1e30f, blocker);
+            ray scattered;              // 跳ね返った後のレイ
+            vec3 attenuation;           // 跳ね返った時に残る色の割合
 
-            // lambert
-            float diffuse = inShadow ? 0.0f : std::max(0.0f, dot(rec.normal, sunDir));
-
-            // Blinn-Phong
-            vec3 view = -unit_vector(r.direction());
-            vec3 halfway = unit_vector(sunDir + view);
-            float spec = inShadow ? 0.0f
-                : std::pow(std::max(0.0f, dot(rec.normal, halfway)), 60.0f) * rec.shine;
-
-            // ---- 3つの光を足す ----
-            //   環境光 × 表面の色      … 影でも真っ黒にならない
-            // + 太陽光 × 表面の色 × 向き … 日の当たる面
-            // + ハイライト × 太陽の色    … ツヤ（表面の色は掛けない = 光そのものの色）
-            return ambient * rec.albedo + diffuse * (sunColor * rec.albedo) + spec * sunColor;
+            // 「次はどこに？」(カメラは素材の種類を知らない。)
+            // lambertian: ランダムな方向（ザラザラ）
+            // metal: 鏡　(+fuzzでぼかす)
+            // dialectric 屈折、反射（ガラス／水）
+            if (rec.mat->scatter(r, rec, attenuation, scattered))
+                // 跳ね返った先の色ｘこの素材の色（自分自身）
+                return attenuation * ray_color(scattered, depth - 1, world);
+            return vec3();  // 光を吸収（クロ）
         }
-
-        // ---- 何にも当たらなかった: 空 ----
-        // 2色のgradient
+        // 空
         vec3 dir = unit_vector(r.direction());
         float t = 0.5f * (dir.y() + 1.0f);
-        vec3 horizon(1.0f, 0.68f, 0.38f);
-        vec3 top(0.85f, 0.40f, 0.35f);
+        vec3 horizon(1.0f, 0.68f, 0.38f);    // 暖かい夕方（地平線に）
+        vec3 top(0.55f, 0.60f, 0.85f);       // 青
         return (1.0f - t) * horizon + t * top;
     }
 };
